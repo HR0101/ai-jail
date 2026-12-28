@@ -1,0 +1,1112 @@
+#!/usr/bin/python3 -I
+"""ai-jail: 自動実行系 AI CLI をファイルシステム最小権限へ隔離するラッパー．
+
+設計は DESIGN.md，使い方は README.md を参照．Python 3 標準ライブラリのみで動作する．
+
+本体は隔離の外で動く．worktree 内の偽の python3 やモジュールを読み込まないように，
+shebang では絶対パスと -I（環境変数と本体の隣にあるモジュールを無視）を指定する．
+"""
+
+import fcntl
+import json
+import os
+import pwd
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+# ---- 終了コード ----
+EXIT_OK = 0
+EXIT_CONFIG_ERROR = 1
+EXIT_BLOCKED = 2
+EXIT_COMMAND_NOT_FOUND = 127
+SIGNAL_EXIT_BASE = 128
+
+# ---- 監査ログ ----
+AUDIT_SCHEMA_VERSION = 1
+AUDIT_LOG_ENV = "AI_JAIL_AUDIT_LOG"
+AUDIT_LOG_RELATIVE_PATH = ".local/state/devflow/ai-jail.jsonl"
+EVENT_STARTED = "started"
+EVENT_ABNORMAL_EXIT = "abnormal_exit"
+EVENT_LAUNCH_FAILED = "launch_failed"
+EVENT_OUTSIDE_WORKTREE = "blocked_outside_worktree"
+EVENT_BROAD_DIRECTORY = "blocked_broad_directory"
+EVENT_FORBIDDEN_PATH = "blocked_forbidden_path"
+
+# ---- ファイル権限 ----
+PRIVATE_FILE_MODE = 0o600
+PRIVATE_DIR_MODE = 0o700
+
+# ---- 実行環境 ----
+SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec"
+# PATH から探すと，worktree 内の偽の git を隔離の外で実行してしまう．
+GIT_PATH = "/usr/bin/git"
+LOG_COMMAND_PATH = "/usr/bin/log"
+PROFILE_TEMP_PREFIX = "ai-jail-profile-"
+PROFILE_TEMP_SUFFIX = ".sb"
+SHARED_TEMP_DIR = "/tmp"
+# UNIX ソケットのパスは約104バイトまでなので，子プロセス専用の一時領域は短い場所に作る．
+SESSION_DIR_PREFIX = "/private/tmp/aj-"
+SESSION_ID_BYTES = 4
+TEMP_DIR_VARIABLES = ("TMPDIR", "TMP", "TEMP")
+STANDARD_DESCRIPTORS = (0, 1, 2)
+# 既存ソケットの置き場所を探す深さ．
+SOCKET_SCAN_DEPTH = 4
+# 拒否ログがシステムに届くまでの待ち時間と，遡る時間の余裕．
+DENIAL_LOG_DELAY_SECONDS = 1.0
+# Ctrl-Z による停止が自身にも届くのを待つ時間と，再開直後とみなす時間．
+STOP_SETTLE_SECONDS = 0.1
+RESUME_GRACE_SECONDS = 0.5
+DENIAL_LOG_MARGIN_SECONDS = 5
+MAX_REPORTED_DENIALS = 40
+CLI_PATHS_SCHEMA_VERSION = 1
+CLI_PATHS_RELATIVE_PATH = "../profiles/cli_paths.json"
+CLI_PATH_KINDS = ("subpaths", "literals", "prefixes")
+CLI_PRIVATE_KIND = "privatePrefixes"
+# macOS の O_EVTONLY．読取権限を要求せずにパス解決用の記述子だけを得る．
+OPEN_EVENT_ONLY = 0x8000
+# macOS の MAXPATHLEN．F_GETPATH の受け取り領域に必要な長さ．
+MAX_PATH_BYTES = 1024
+
+# ---- ポリシー定義（ホームからの相対パス） ----
+BROAD_DIRECTORIES = ("", "Projects", "Projects/CreateApp")
+HIDDEN_DIRECTORIES = ("Projects", "Obsidian")
+CREDENTIAL_DIRECTORIES = (".ssh", ".aws", ".gnupg", "Library/Keychains")
+# --allow-read で明示した場合だけ読める，認証情報，コマンド履歴，私的なデータ．
+SECRET_HOME_PATHS = (
+  ".netrc",
+  ".npmrc",
+  ".pypirc",
+  ".git-credentials",
+  ".config/git/credentials",
+  ".config/gcloud",
+  ".config/op",
+  ".docker/config.json",
+  ".azure",
+  ".oci",
+  ".kube",
+  ".cargo/credentials.toml",
+  ".gem/credentials",
+  ".terraform.d/credentials.tfrc.json",
+  ".wrangler",
+  "Library/Preferences/.wrangler",
+  ".zsh_history",
+  ".zsh_sessions",
+  ".bash_history",
+  ".python_history",
+  ".node_repl_history",
+  ".sqlite_history",
+  "Library/Cookies",
+  "Library/Mail",
+  "Library/Messages",
+  "Library/Safari",
+  "Library/Containers/com.apple.Safari",
+  "Library/Application Support/Arc",
+  "Library/Application Support/BraveSoftware",
+  "Library/Application Support/Chromium",
+  "Library/Application Support/Firefox",
+  "Library/Application Support/Google/Chrome",
+  "Library/Application Support/Microsoft Edge",
+)
+PROTECTED_HOME_PATHS = (
+  ".claude/settings.json",
+  ".claude/rm-guard",
+  ".gitconfig",
+  ".zshrc",
+  ".zprofile",
+  ".zshenv",
+  ".local/bin/ai-jail",
+)
+PROTECTED_HOME_PREFIXES = (".local/state/devflow/ai-jail",)
+
+# ---- ポリシー定義（git） ----
+SHARED_GIT_WRITABLE_DIRS = ("objects", "refs", "logs")
+# packed-refs は .lock と .new を経由して置き換えられる．
+SHARED_GIT_WRITABLE_FILES = ("packed-refs", "packed-refs.lock", "packed-refs.new")
+SHARED_GIT_PROTECTED = ("hooks", "config")
+# 書き換えられると，次回の git が別の hooks / config を参照してしまうファイル．
+GIT_POINTER_FILES = ("commondir", "gitdir", "config.worktree")
+
+# ---- ポリシー定義（ファイル名） ----
+ENV_FILE_PREFIX = ".env"
+CREDENTIAL_SUFFIXES = (".p8", ".p12", ".mobileprovision")
+# 共有の一時領域に置かれ，隔離の外のコマンドが実行内容として信用するキャッシュ．
+TRUSTED_CACHE_PREFIXES = ("xcrun_db", "node-compile-cache", "v8-compile-cache", "jiti", "tsx-")
+
+# ---- ポリシー定義（UNIX ソケット） ----
+# 名前解決とシステムログだけは，隔離の外のソケットへの接続を許可する．
+# 起動後に作られても，隔離内から移動や先回りの作成をさせないソケット置き場（共有の一時領域）．
+SOCKET_DIR_PREFIXES = ("tmux-",)
+SYSTEM_SOCKETS = ("/private/var/run/mDNSResponder", "/private/var/run/syslog")
+
+USAGE = """使い方:
+  ai-jail [--allow-env] [--allow-read PATH]... [--allow-write PATH]... [--allow-socket PATH]...
+          [--report-denials] [--dry-run] [--] <cmd> [args...]
+
+オプション:
+  --allow-env         対象 worktree 直下の .env* の読取を許可する
+  --allow-read PATH   読取を追加で許可する（複数指定可）
+  --allow-write PATH  読取と書込を追加で許可する（複数指定可）
+  --allow-socket PATH 隔離の外の UNIX ソケットへの接続を許可する（複数指定可）
+  --report-denials    終了後に，隔離で拒否された操作の一覧を表示する
+  --dry-run           Seatbelt プロファイルと起動予定コマンドを表示して終了する
+  -h, --help          この説明を表示する
+"""
+
+
+class UsageError(Exception):
+  """コマンドライン引数の誤り．"""
+
+
+class ConfigError(Exception):
+  """設定ファイルや実行環境の不備．"""
+
+
+class BlockedError(Exception):
+  """起動前ガードによる拒否．"""
+
+  def __init__(self, event: str, message: str):
+    super().__init__(message)
+    self.event = event
+
+
+@dataclass(frozen=True)
+class CliOptions:
+  """解析済みのコマンドライン引数．"""
+
+  cmdArgs: Tuple[str, ...]
+  allowEnv: bool = False
+  allowRead: Tuple[str, ...] = ()
+  allowWrite: Tuple[str, ...] = ()
+  allowSocket: Tuple[str, ...] = ()
+  reportDenials: bool = False
+  dryRun: bool = False
+  showHelp: bool = False
+
+
+@dataclass(frozen=True)
+class GitContext:
+  """正規化済みの git パス．"""
+
+  worktreeRoot: str
+  gitDir: str
+  gitCommonDir: str
+
+
+@dataclass(frozen=True)
+class CliPaths:
+  """CLI 別の追加書込許可パス．"""
+
+  subpaths: Tuple[str, ...] = ()
+  literals: Tuple[str, ...] = ()
+  prefixes: Tuple[str, ...] = ()
+  # 他の CLI の認証情報や会話履歴．起動した CLI 自身の分は含まない．
+  foreignPrefixes: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SandboxPolicy:
+  """隔離機構に依存しないポリシー．書込は既定拒否，読取は既定許可とする．
+
+  優先順位は，後ろの項目ほど強い．
+  """
+
+  writableTrees: Tuple[str, ...]
+  writableFiles: Tuple[str, ...]
+  writablePrefixes: Tuple[str, ...]
+  hiddenTrees: Tuple[str, ...]
+  readableTrees: Tuple[str, ...]
+  # .env* を読める唯一のディレクトリ（直下のみ）．None なら全面禁止．
+  envReadableDir: Optional[str]
+  # --allow-read / --allow-write で明示された場合（secretGrants）だけ読める領域．
+  secretTrees: Tuple[str, ...]
+  secretPrefixes: Tuple[str, ...]
+  secretGrants: Tuple[str, ...]
+  credentialTrees: Tuple[str, ...]
+  protectedPaths: Tuple[str, ...]
+  protectedPrefixes: Tuple[str, ...]
+  # 他の worktree とサブモジュールの git 設定を保護する共有 .git．
+  gitCommonDir: str
+  # 接続を許可する UNIX ソケット．socketTrees は配下の全て，socketPaths は個別のパス．
+  socketTrees: Tuple[str, ...]
+  socketPaths: Tuple[str, ...]
+  # ai-jail 自身が使っている端末．他の端末の読み書きは許可しない．
+  terminalPaths: Tuple[str, ...]
+  # 子プロセス専用の一時領域．実行時に作成し，終了時に削除する．
+  sessionDir: str
+  # 改名による保護回避を防ぐため，移動と削除を禁止するパス．
+  pinnedPaths: Tuple[str, ...] = field(default=())
+
+
+# ---------------------------------------------------------------------------
+# パス操作
+# ---------------------------------------------------------------------------
+
+def getKernelPath(path: str) -> str:
+  """実在するパスを，カーネルが持つ表記（大文字小文字・正規化形）で返す．"""
+  try:
+    descriptor = os.open(path, OPEN_EVENT_ONLY | os.O_NONBLOCK)
+  except OSError:
+    return path
+  try:
+    buffer = fcntl.fcntl(descriptor, fcntl.F_GETPATH, b"\0" * MAX_PATH_BYTES)
+    return os.fsdecode(buffer.split(b"\0", 1)[0]) or path
+  except OSError:
+    return path
+  finally:
+    os.close(descriptor)
+
+
+def canonicalizePath(path: str) -> str:
+  """シンボリックリンクと表記揺れを解決する．未作成の末尾はそのまま残す．"""
+  resolved = os.path.realpath(path)
+  missingParts: List[str] = []
+  existing = resolved
+  while not os.path.lexists(existing) and existing != os.path.dirname(existing):
+    existing, name = os.path.split(existing)
+    missingParts.append(name)
+  return os.path.join(getKernelPath(existing), *reversed(missingParts))
+
+
+def canonicalizeParent(path: str) -> str:
+  """親ディレクトリだけを正規化し，末尾のシンボリックリンクは辿らない．"""
+  parent, name = os.path.split(path)
+  return os.path.join(canonicalizePath(parent), name)
+
+
+def getPathAliases(path: str) -> List[str]:
+  """パス自身の位置と，リンク先の位置の両方を返す．"""
+  return uniquePaths([canonicalizeParent(path), canonicalizePath(path)])
+
+
+def isWithin(path: str, parent: str) -> bool:
+  """path が parent 自身またはその配下かを判定する．"""
+  return path == parent or path.startswith(parent.rstrip("/") + "/")
+
+
+def uniquePaths(paths) -> List[str]:
+  """順序を保って重複を除く．"""
+  return list(dict.fromkeys(paths))
+
+
+def getAncestors(path: str) -> List[str]:
+  """ルートを除く全ての親ディレクトリを返す．"""
+  ancestors = []
+  parent = os.path.dirname(path)
+  while parent != os.path.dirname(parent):
+    ancestors.append(parent)
+    parent = os.path.dirname(parent)
+  return ancestors
+
+
+def findSocketDirs(root: str, depth: int = SOCKET_SCAN_DEPTH) -> List[str]:
+  """UNIX ソケットが置かれたディレクトリを探す．読めない場所は飛ばす．"""
+  found: List[str] = []
+  try:
+    with os.scandir(root) as entries:
+      for entry in entries:
+        if entry.is_dir(follow_symlinks=False):
+          found.extend(findSocketDirs(entry.path, depth - 1) if depth > 1 else [])
+        elif not entry.is_file(follow_symlinks=False) and isSocket(entry.path):
+          found.append(root)
+  except OSError:
+    pass
+  return uniquePaths(found)
+
+
+def listDirectories(root: str) -> List[str]:
+  """直下のディレクトリを返す．"""
+  with os.scandir(root) as entries:
+    return [entry.path for entry in entries if entry.is_dir(follow_symlinks=False)]
+
+
+def isSocket(path: str) -> bool:
+  """パス自身が UNIX ソケットかを判定する．"""
+  try:
+    return stat.S_ISSOCK(os.lstat(path).st_mode)
+  except OSError:
+    return False
+
+
+def getHomeDirs() -> List[str]:
+  """保護対象のホームを返す．先頭は $HOME，2番目以降はアカウント本来のホーム．
+
+  $HOME が書き換えられていても，本来のホームを保護し続けるために両方を使う．
+  """
+  accountHome = pwd.getpwuid(os.getuid()).pw_dir
+  return uniquePaths(canonicalizePath(home) for home in (os.environ.get("HOME") or accountHome, accountHome))
+
+
+def expandHomePaths(relativePaths) -> List[str]:
+  """全ホームについて，相対パスを絶対パスへ展開する．"""
+  expanded: List[str] = []
+  for home in getHomeDirs():
+    for relativePath in relativePaths:
+      expanded.extend(getPathAliases(os.path.join(home, relativePath)) if relativePath else [home])
+  return uniquePaths(expanded)
+
+
+# ---------------------------------------------------------------------------
+# 引数解析
+# ---------------------------------------------------------------------------
+
+def parseArguments(arguments: List[str]) -> CliOptions:
+  """最初のコマンド名までを ai-jail 自身のオプションとして解析する．"""
+  flags = {"--allow-env": False, "--dry-run": False, "--report-denials": False}
+  pathOptions = {"--allow-read": [], "--allow-write": [], "--allow-socket": []}
+  index = 0
+  while index < len(arguments):
+    argument = arguments[index]
+    name, hasValue, value = argument.partition("=")
+    if argument == "--":
+      index += 1
+      break
+    if not argument.startswith("-"):
+      break
+    if argument in ("-h", "--help"):
+      return CliOptions(cmdArgs=(), showHelp=True)
+    if argument in flags:
+      flags[argument] = True
+    elif name in pathOptions:
+      if not hasValue:
+        index += 1
+        value = arguments[index] if index < len(arguments) else ""
+      if not value or value == "--":
+        raise UsageError(f"{name} にはパスが必要です．")
+      pathOptions[name].append(value)
+    else:
+      raise UsageError(f"不明なオプションです: {argument}")
+    index += 1
+  cmdArgs = tuple(arguments[index:])
+  if not cmdArgs or not cmdArgs[0]:
+    raise UsageError("実行するコマンドを指定してください．")
+  return CliOptions(
+    cmdArgs=cmdArgs,
+    allowEnv=flags["--allow-env"],
+    allowRead=tuple(pathOptions["--allow-read"]),
+    allowWrite=tuple(pathOptions["--allow-write"]),
+    allowSocket=tuple(pathOptions["--allow-socket"]),
+    reportDenials=flags["--report-denials"],
+    dryRun=flags["--dry-run"],
+  )
+
+
+# ---------------------------------------------------------------------------
+# 起動前ガード
+# ---------------------------------------------------------------------------
+
+def queryGitPath(cwd: str, option: str) -> str:
+  """git rev-parse の結果を正規化した絶対パスで返す．"""
+  # 呼び出し元の GIT_DIR 等で解決結果をすり替えられないように除去する．
+  environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+  try:
+    result = subprocess.run(
+      [GIT_PATH, "rev-parse", option], cwd=cwd, env=environment, capture_output=True, check=False
+    )
+  except OSError as error:
+    raise ConfigError(f"git を実行できません: {error}") from error
+  output = os.fsdecode(result.stdout)
+  output = output[:-1] if output.endswith("\n") else output
+  if result.returncode != 0 or not output:
+    raise BlockedError(EVENT_OUTSIDE_WORKTREE, f"git worktree の外では起動できません: {cwd}")
+  return canonicalizePath(os.path.join(cwd, output))
+
+
+def resolveGitContext(cwd: str) -> GitContext:
+  """現在位置の worktree と git ディレクトリを解決する．"""
+  return GitContext(
+    worktreeRoot=queryGitPath(cwd, "--show-toplevel"),
+    gitDir=queryGitPath(cwd, "--git-dir"),
+    gitCommonDir=queryGitPath(cwd, "--git-common-dir"),
+  )
+
+
+def isTooBroad(path: str) -> bool:
+  """広すぎる親ディレクトリ，または資格情報の親にあたるかを判定する．"""
+  guarded = expandHomePaths(BROAD_DIRECTORIES) + expandHomePaths(CREDENTIAL_DIRECTORIES)
+  return any(isWithin(guardedPath, path) for guardedPath in guarded)
+
+
+def isCredentialPath(path: str) -> bool:
+  """絶対禁止の資格情報パスかを判定する．"""
+  if any(isWithin(path, tree) for tree in expandHomePaths(CREDENTIAL_DIRECTORIES)):
+    return True
+  name = os.path.basename(path).lower()
+  return name.startswith(ENV_FILE_PREFIX) or name.endswith(CREDENTIAL_SUFFIXES)
+
+
+def ensureLaunchable(cwd: str, context: GitContext) -> None:
+  """広すぎる起動位置と，不自然な git 構成を拒否する．"""
+  for path in (cwd, context.worktreeRoot, context.gitDir, context.gitCommonDir):
+    if isTooBroad(path):
+      raise BlockedError(EVENT_BROAD_DIRECTORY, f"範囲が広すぎるため起動できません: {path}")
+    if any(isWithin(path, tree) for tree in expandHomePaths(CREDENTIAL_DIRECTORIES)):
+      raise BlockedError(EVENT_FORBIDDEN_PATH, f"資格情報の領域では起動できません: {path}")
+  # core.worktree 等により，現在位置と無関係な場所が書込許可になるのを防ぐ．
+  if not isWithin(cwd, context.worktreeRoot):
+    raise BlockedError(EVENT_OUTSIDE_WORKTREE, f"現在位置が worktree の外にあります: {cwd}")
+  worktreeStore = os.path.join(context.gitCommonDir, "worktrees")
+  if context.gitDir != context.gitCommonDir and not isWithin(context.gitDir, worktreeStore):
+    raise BlockedError(EVENT_FORBIDDEN_PATH, f"git-dir が共有 .git の配下にありません: {context.gitDir}")
+
+
+def isEscapingLink(lexicalPath: str, resolved: str, worktreeRoot: str) -> bool:
+  """worktree 内に置かれたリンクが，worktree の外を指しているかを判定する．"""
+  return isWithin(lexicalPath, worktreeRoot) and not isWithin(resolved, worktreeRoot)
+
+
+def resolveGrantPaths(cwd: str, worktreeRoot: str, paths, isWrite: bool) -> List[str]:
+  """--allow-read / --allow-write のパスを検査し，正規化して返す．"""
+  resolvedPaths = []
+  for path in paths:
+    lexicalPath = os.path.normpath(os.path.join(cwd, os.path.expanduser(path)))
+    resolved = canonicalizePath(lexicalPath)
+    if isEscapingLink(lexicalPath, resolved, worktreeRoot):
+      raise BlockedError(EVENT_FORBIDDEN_PATH, f"worktree の外を指すリンクは許可できません: {path}")
+    if isCredentialPath(resolved):
+      raise BlockedError(EVENT_FORBIDDEN_PATH, f"資格情報や .env は許可対象にできません: {path}")
+    if isTooBroad(resolved):
+      raise BlockedError(EVENT_FORBIDDEN_PATH, f"範囲が広すぎるため許可できません: {path}")
+    if isWrite and any(isWithin(resolved, item) for item in expandHomePaths(PROTECTED_HOME_PATHS)):
+      raise BlockedError(EVENT_FORBIDDEN_PATH, f"保護対象への書込は許可できません: {path}")
+    resolvedPaths.append(resolved)
+  return resolvedPaths
+
+
+def resolveSocketPaths(cwd: str, paths) -> List[str]:
+  """--allow-socket のパスを検査し，正規化して返す．"""
+  resolvedPaths = []
+  for path in paths:
+    resolved = canonicalizePath(os.path.join(cwd, os.path.expanduser(path)))
+    if not isSocket(resolved):
+      raise BlockedError(EVENT_FORBIDDEN_PATH, f"UNIX ソケットではないため許可できません: {path}")
+    resolvedPaths.append(resolved)
+  return resolvedPaths
+
+
+# ---------------------------------------------------------------------------
+# ポリシー構築
+# ---------------------------------------------------------------------------
+
+def getCliPathsFile() -> str:
+  """リンク経由の起動でも，本体と同じリポジトリの設定ファイルを返す．"""
+  return canonicalizePath(os.path.join(os.path.dirname(os.path.realpath(__file__)), CLI_PATHS_RELATIVE_PATH))
+
+
+def loadCliPaths(cliName: str) -> CliPaths:
+  """CLI 別の書込許可パスを読み込む．未登録の CLI には何も追加しない．"""
+  configPath = getCliPathsFile()
+  try:
+    with open(configPath, encoding="utf-8") as configFile:
+      config = json.load(configFile)
+    if config["schemaVersion"] != CLI_PATHS_SCHEMA_VERSION:
+      raise ConfigError(f"schemaVersion が未対応です: {configPath}")
+    entry = config["clis"].get(cliName, {})
+    writable = {kind: tuple(resolveCliPath(path) for path in entry.get(kind, [])) for kind in CLI_PATH_KINDS}
+    foreign = [
+      resolveCliPath(path)
+      for name, other in config["clis"].items() if name != cliName
+      for path in other.get(CLI_PRIVATE_KIND, [])
+    ]
+    return CliPaths(**writable, foreignPrefixes=tuple(uniquePaths(foreign)))
+  except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    raise ConfigError(f"CLI 別設定を読み込めません: {configPath}: {error!r}") from error
+
+
+def resolveCliPath(path: str) -> str:
+  """設定ファイルの ~/ 始まりのパスを検査し，正規化して返す．
+
+  許可パス自体は隔離中に書き換えられるため，末尾のリンクを辿ると，
+  次回の起動時にリンク先まで書込許可になってしまう．
+  """
+  if not path.startswith("~/") or ".." in path.split("/"):
+    raise ConfigError(f"CLI 別設定のパスは ~/ で始めてください: {path}")
+  resolved = canonicalizeParent(os.path.join(getHomeDirs()[0], path[len("~/"):].rstrip("/")))
+  if isTooBroad(resolved) or isCredentialPath(resolved):
+    raise ConfigError(f"CLI 別設定に許可できないパスがあります: {path}")
+  return resolved
+
+
+def getAuditLogPath() -> str:
+  """監査ログの出力先を返す．環境変数で差し替えられる．"""
+  return os.environ.get(AUDIT_LOG_ENV) or os.path.join(getHomeDirs()[0], AUDIT_LOG_RELATIVE_PATH)
+
+
+def getTempDirs() -> List[str]:
+  """書込を許可する一時領域を返す．"""
+  tempDirs = uniquePaths(canonicalizePath(path) for path in (tempfile.gettempdir(), SHARED_TEMP_DIR))
+  for path in tempDirs:
+    if isTooBroad(path) or isCredentialPath(path):
+      raise ConfigError(f"一時領域の指定が広すぎます．TMPDIR を確認してください: {path}")
+  return tempDirs
+
+
+def getTerminalPaths() -> List[str]:
+  """標準入出力につながっている端末のパスを返す．"""
+  terminals = []
+  for descriptor in STANDARD_DESCRIPTORS:
+    try:
+      terminals.append(os.ttyname(descriptor))
+    except OSError:
+      # 端末ではないか，閉じられている．
+      continue
+  return uniquePaths(terminals)
+
+
+def selectSecretGrants(grants, secretTrees, secretPrefixes) -> List[str]:
+  """秘密の領域の内側を明示した許可だけを返す．親ディレクトリの許可では解除しない．"""
+  return [
+    path for path in grants
+    if any(isWithin(path, tree) for tree in secretTrees) or any(path.startswith(prefix) for prefix in secretPrefixes)
+  ]
+
+
+def getProtectedGitPaths(context: GitContext, extraRoots) -> List[str]:
+  """書込を禁止する git 関連パスを返す．"""
+  protected = [os.path.join(context.gitCommonDir, name) for name in SHARED_GIT_PROTECTED]
+  for gitDir in uniquePaths([context.gitDir, context.gitCommonDir]):
+    protected.extend(os.path.join(gitDir, name) for name in GIT_POINTER_FILES)
+  for root in [context.worktreeRoot, *extraRoots]:
+    protected.extend(os.path.join(root, ".git", name) for name in SHARED_GIT_PROTECTED)
+  # 連結 worktree の .git はファイルなので，参照先の書き換え自体を禁止する．
+  worktreePointer = os.path.join(context.worktreeRoot, ".git")
+  if os.path.isfile(worktreePointer):
+    protected.append(worktreePointer)
+  return uniquePaths(protected)
+
+
+def buildPolicy(cwd: str, context: GitContext, options: CliOptions) -> SandboxPolicy:
+  """解決済みの情報から，隔離機構に依存しないポリシーを組み立てる．"""
+  readGrants = resolveGrantPaths(cwd, context.worktreeRoot, options.allowRead, isWrite=False)
+  writeGrants = resolveGrantPaths(cwd, context.worktreeRoot, options.allowWrite, isWrite=True)
+  cliPaths = loadCliPaths(os.path.basename(options.cmdArgs[0]))
+  tempDirs = getTempDirs()
+  sessionDir = SESSION_DIR_PREFIX + secrets.token_hex(SESSION_ID_BYTES)
+  secretTrees = expandHomePaths(SECRET_HOME_PATHS)
+  credentialTrees = expandHomePaths(CREDENTIAL_DIRECTORIES)
+  protectedPaths = uniquePaths([
+    *expandHomePaths(PROTECTED_HOME_PATHS),
+    *getProtectedGitPaths(context, writeGrants),
+    *getPathAliases(getAuditLogPath()),
+    # 次回の起動は隔離の外で行われるため，本体と設定はディレクトリごと保護する．
+    os.path.dirname(canonicalizePath(__file__)),
+    os.path.dirname(getCliPathsFile()),
+  ])
+  protectedPrefixes = uniquePaths([
+    *expandHomePaths(PROTECTED_HOME_PREFIXES),
+    # 並行起動した別の ai-jail のプロファイルを，読込前に改ざんさせない．
+    *(os.path.join(tempDir, name) for tempDir in tempDirs for name in (
+      PROFILE_TEMP_PREFIX, *TRUSTED_CACHE_PREFIXES, *SOCKET_DIR_PREFIXES
+    )),
+  ])
+  pinnedPaths = [
+    context.worktreeRoot, context.gitDir, context.gitCommonDir, os.path.join(context.worktreeRoot, ".git"), sessionDir
+  ]
+  for path in [
+    *protectedPaths, *protectedPrefixes, *credentialTrees, *secretTrees, *cliPaths.foreignPrefixes, context.worktreeRoot
+  ]:
+    pinnedPaths.extend(getAncestors(path))
+  # 今は空でも，後からソケットが作られる場合がある．
+  pinnedPaths.extend(listDirectories(canonicalizePath(SHARED_TEMP_DIR)))
+  # 既存ソケットの親を接続許可領域へ移すと接続できてしまうため，移動を禁止する．
+  for tree in [*tempDirs, *cliPaths.subpaths, *writeGrants]:
+    for socketDir in findSocketDirs(tree):
+      pinnedPaths.extend(path for path in [socketDir, *getAncestors(socketDir)] if isWithin(path, tree))
+  return SandboxPolicy(
+    writableTrees=tuple(uniquePaths([
+      context.worktreeRoot,
+      context.gitDir,
+      *(os.path.join(context.gitCommonDir, name) for name in SHARED_GIT_WRITABLE_DIRS),
+      *tempDirs,
+      sessionDir,
+      *cliPaths.subpaths,
+      *writeGrants,
+    ])),
+    writableFiles=tuple(uniquePaths([
+      *(os.path.join(context.gitCommonDir, name) for name in SHARED_GIT_WRITABLE_FILES),
+      *cliPaths.literals,
+    ])),
+    writablePrefixes=cliPaths.prefixes,
+    hiddenTrees=tuple(expandHomePaths(HIDDEN_DIRECTORIES)),
+    readableTrees=tuple(uniquePaths([
+      context.worktreeRoot, context.gitDir, context.gitCommonDir, *readGrants, *writeGrants
+    ])),
+    envReadableDir=context.worktreeRoot if options.allowEnv else None,
+    secretTrees=tuple(secretTrees),
+    secretPrefixes=cliPaths.foreignPrefixes,
+    secretGrants=tuple(selectSecretGrants([*readGrants, *writeGrants], secretTrees, cliPaths.foreignPrefixes)),
+    credentialTrees=tuple(credentialTrees),
+    protectedPaths=tuple(protectedPaths),
+    protectedPrefixes=tuple(protectedPrefixes),
+    gitCommonDir=context.gitCommonDir,
+    socketTrees=tuple(uniquePaths([context.worktreeRoot, context.gitDir, sessionDir])),
+    socketPaths=tuple(uniquePaths([*SYSTEM_SOCKETS, *resolveSocketPaths(cwd, options.allowSocket)])),
+    terminalPaths=tuple(getTerminalPaths()),
+    sessionDir=sessionDir,
+    pinnedPaths=tuple(uniquePaths(pinnedPaths)),
+  )
+
+
+# ---------------------------------------------------------------------------
+# Seatbelt バックエンド
+# ---------------------------------------------------------------------------
+
+def quoteSbplString(path: str) -> str:
+  """パスを SBPL の文字列リテラルへ変換する．"""
+  ensureSbplSafe(path)
+  return '"' + path.replace("\\", "\\\\") + '"'
+
+
+def escapeSbplRegex(text: str) -> str:
+  """正規表現の特殊文字だけをエスケープする．"""
+  ensureSbplSafe(text)
+  return re.sub(r"([\\.^$*+?()\[\]{}|])", r"\\\1", text)
+
+
+def ensureSbplSafe(text: str) -> None:
+  """プロファイルへ規則を注入できる文字を含むパスを拒否する．"""
+  if '"' in text or any(not character.isprintable() for character in text):
+    raise ConfigError(f"引用符や制御文字を含むパスは扱えません: {text!r}")
+
+
+def buildCaseInsensitiveRegex(text: str) -> str:
+  """大文字小文字を区別しない正規表現の断片を作る．"""
+  return "".join(
+    f"[{character.lower()}{character.upper()}]" if character.isalpha() else escapeSbplRegex(character)
+    for character in text
+  )
+
+
+class SandboxExecBackend:
+  """macOS 標準の sandbox-exec による隔離．"""
+
+  # 端末や標準出力として必要なデバイス．
+  DEVICE_FILES = ("/dev/null", "/dev/zero", "/dev/tty", "/dev/ptmx", "/dev/stdout", "/dev/stderr", "/dev/dtracehelper")
+  DEVICE_REGEXES = (r"^/dev/fd/[0-9]+$",)
+  DENIAL_PATTERN = re.compile(r"Sandbox: (?P<process>.+)\(\d+\) deny\(\d+\) (?P<operation>.+)")
+  TERMINAL_REGEX = r"^/dev/ttys[0-9]+$"
+
+  def renderProfile(self, policy: SandboxPolicy) -> str:
+    """ポリシーを SBPL へ変換する．SBPL は後に書いた規則が優先される．"""
+    sections = [
+      ["(version 1)", "(allow default)", self.deny(policy, "file-write*")],
+      self.renderEscapeDeny(policy),
+      self.renderWriteAllow(policy),
+      self.renderTerminals(policy),
+      self.renderSockets(policy),
+      self.renderReadRegions(policy),
+      self.renderSecretDeny(policy),
+      self.renderSensitiveNames(policy),
+      self.renderCredentialDeny(policy),
+      self.renderSelfProtection(policy),
+    ]
+    return "\n\n".join("\n".join(section) for section in sections) + "\n"
+
+  def renderEscapeDeny(self, policy: SandboxPolicy) -> List[str]:
+    """隔離を継承しないプロセスを他のアプリ経由で起動させない規則を出力する．
+
+    open で起動したアプリや，AppleEvent で操作したアプリは，隔離の外で動く．
+    TIOCSTI は端末の入力欄へ文字を送り込めるため，終了後の親シェルに実行されてしまう．
+    """
+    return [
+      ";; 隔離外プロセスを経由した脱出の禁止",
+      self.deny(policy, "lsopen appleevent-send user-preference-write"),
+      self.deny(policy, "file-ioctl", ["(ioctl-command TIOCSTI)"]),
+      ";; 隔離外プロセスへのシグナル送信の禁止",
+      self.deny(policy, "signal"),
+      "(allow signal (target same-sandbox))",
+    ]
+
+  def renderWriteAllow(self, policy: SandboxPolicy) -> List[str]:
+    """書込許可を出力する．"""
+    filters = [
+      *(self.subpath(path) for path in policy.writableTrees),
+      *(self.literal(path) for path in (*policy.writableFiles, *self.DEVICE_FILES)),
+      *(self.regex(f"^{escapeSbplRegex(prefix)}[^/]*$") for prefix in policy.writablePrefixes),
+      *(self.regex(pattern) for pattern in self.DEVICE_REGEXES),
+    ]
+    return [";; 書込許可", self.rule("allow file-write*", filters)]
+
+  def renderTerminals(self, policy: SandboxPolicy) -> List[str]:
+    """端末の規則を出力する．使えるのは起動元の端末と，隔離内で新しく作った端末だけにする．"""
+    operations = "file-read-data file-write*"
+    ownTerminals = f'(require-all {self.regex(self.TERMINAL_REGEX)} (extension "com.apple.sandbox.pty"))'
+    return [
+      ";; 他の端末の読み書きの禁止",
+      self.deny(policy, operations, [self.regex(self.TERMINAL_REGEX)]),
+      self.rule(f"allow {operations}", [ownTerminals, *(self.literal(path) for path in policy.terminalPaths)]),
+    ]
+
+  def renderSockets(self, policy: SandboxPolicy) -> List[str]:
+    """UNIX ソケットの規則を出力する．
+
+    tmux，Docker，ssh-agent などの常駐プロセスは，接続できると隔離の外で操作を代行する．
+    ソケットを許可領域へ移して接続する回避も防ぐ．
+    """
+    trees = [self.subpath(path) for path in policy.socketTrees]
+    allowed = [*trees, *(self.literal(path) for path in policy.socketPaths)]
+    return [
+      ";; 隔離外の UNIX ソケットへの接続の禁止",
+      self.deny(policy, "network-outbound", ["(remote unix-socket)"]),
+      self.rule("allow network-outbound", [f"(remote unix-socket {item})" for item in allowed]),
+      self.deny(policy, "file-write-unlink", ["(vnode-type SOCKET)"]),
+      self.rule("allow file-write-unlink", [f"(require-all (vnode-type SOCKET) {item})" for item in trees]),
+    ]
+
+  def renderReadRegions(self, policy: SandboxPolicy) -> List[str]:
+    """非対象領域の読取禁止と，対象領域の再許可を出力する．
+
+    親ディレクトリの lstat は通常動作に必要なので，メタデータは禁止しない．
+    """
+    operations = "file-read-data file-read-xattr"
+    return [
+      ";; 非対象領域の読取禁止と，対象領域の再許可",
+      self.deny(policy, operations, [self.subpath(path) for path in policy.hiddenTrees]),
+      self.rule(f"allow {operations}", [self.subpath(path) for path in policy.readableTrees]),
+    ]
+
+  def renderSecretDeny(self, policy: SandboxPolicy) -> List[str]:
+    """認証情報，履歴，他の CLI のデータの読取禁止と，明示された例外を出力する．"""
+    operations = "file-read-data file-read-xattr file-write-unlink file-link"
+    lines = [
+      ";; 認証情報，履歴，他の CLI のデータの読取禁止",
+      self.deny(policy, operations, [
+        *(self.subpath(path) for path in policy.secretTrees),
+        *(self.regex(f"^{escapeSbplRegex(prefix)}") for prefix in policy.secretPrefixes),
+      ]),
+    ]
+    if policy.secretGrants:
+      lines.append(self.rule("allow file-read-data file-read-xattr", [self.subpath(path) for path in policy.secretGrants]))
+    return lines
+
+  def renderSensitiveNames(self, policy: SandboxPolicy) -> List[str]:
+    """名前で判定する機密ファイルの規則を出力する．
+
+    改名やハードリンクで名前を変えると読取禁止を回避できるため，それらも禁止する．
+    """
+    operations = "file-read-data file-read-xattr file-write-unlink file-link"
+    envPattern = buildCaseInsensitiveRegex(ENV_FILE_PREFIX) + "[^/]*$"
+    suffixPatterns = [f"{buildCaseInsensitiveRegex(suffix)}$" for suffix in CREDENTIAL_SUFFIXES]
+    lines = [";; .env* の読取禁止", self.deny(policy, operations, [self.regex("/" + envPattern)])]
+    if policy.envReadableDir is not None:
+      pattern = f"^{escapeSbplRegex(policy.envReadableDir)}/{envPattern}"
+      lines += [";; --allow-env: 対象 worktree 直下のみ許可", self.rule(f"allow {operations}", [self.regex(pattern)])]
+    lines += [";; 署名資産の読取禁止", self.deny(policy, operations, [self.regex(item) for item in suffixPatterns])]
+    return lines
+
+  def renderCredentialDeny(self, policy: SandboxPolicy) -> List[str]:
+    """資格情報ディレクトリの読取禁止を出力する．"""
+    return [
+      ";; 資格情報の読取と書込の禁止",
+      self.deny(policy, "file-read* file-write*", [self.subpath(path) for path in policy.credentialTrees]),
+    ]
+
+  def renderSelfProtection(self, policy: SandboxPolicy) -> List[str]:
+    """自己保護の書込禁止を出力する．最優先とするため必ず最後に置く．"""
+    commonDir = escapeSbplRegex(policy.gitCommonDir)
+    pointers = "|".join(escapeSbplRegex(name) for name in GIT_POINTER_FILES)
+    protected = "|".join([*(f"{name}(/.*)?" for name in SHARED_GIT_PROTECTED), pointers])
+    # サブモジュールは共有 .git と，連結 worktree の git-dir の両方に置かれうる．
+    modules = f"^{commonDir}/(worktrees/[^/]+/)?modules"
+    return [
+      ";; 自己保護（優先 deny）",
+      self.deny(policy, "file-write*", [
+        *(self.subpath(path) for path in policy.protectedPaths),
+        *(self.regex(f"^{escapeSbplRegex(prefix)}") for prefix in policy.protectedPrefixes),
+        self.regex(f"^{commonDir}/worktrees/[^/]+/({pointers})$"),
+        self.regex(f"{modules}/(.*/)?({protected})$"),
+      ]),
+      ";; 親ディレクトリの改名による回避の禁止",
+      self.deny(policy, "file-write-unlink", [
+        *(self.literal(path) for path in policy.pinnedPaths),
+        self.regex(f"^{commonDir}/worktrees(/[^/]+)?$"),
+        f'(require-all (vnode-type DIRECTORY) {self.regex(f"{modules}(/.*)?$")})',
+      ]),
+    ]
+
+  def deny(self, policy: SandboxPolicy, operations: str, filters: Optional[List[str]] = None) -> str:
+    """禁止規則を整形する．拒否ログを起動ごとに探せるように，識別子を付ける．
+
+    filters を省略すると，操作全体を禁止する．
+    """
+    if filters is not None and not filters:
+      raise ConfigError(f"対象のない規則は生成できません: {operations}")
+    message = f"(with message {quoteSbplString(os.path.basename(policy.sessionDir))})"
+    return self.rule(f"deny {operations}", [message] if filters is None else [*filters, message])
+
+  @staticmethod
+  def rule(action: str, filters: List[str]) -> str:
+    """1つの規則を整形する．フィルタが空だと全体に効くため，空は許さない．"""
+    if not filters:
+      raise ConfigError(f"対象のない規則は生成できません: {action}")
+    return "\n".join([f"({action}", *(f"  {item}" for item in filters)]) + ")"
+
+  @staticmethod
+  def subpath(path: str) -> str:
+    return f"(subpath {quoteSbplString(path)})"
+
+  @staticmethod
+  def literal(path: str) -> str:
+    return f"(literal {quoteSbplString(path)})"
+
+  @staticmethod
+  def regex(pattern: str) -> str:
+    return f'(regex #"{pattern}")'
+
+  def run(self, policy: SandboxPolicy, cmdArgs: List[str]) -> int:
+    """一時プロファイルと専用の一時領域を作成して実行し，終了時に必ず削除する．"""
+    profile = self.renderProfile(policy)
+    environment = {**os.environ, **{name: policy.sessionDir for name in TEMP_DIR_VARIABLES}}
+    with SignalForwarder() as forwarder:
+      profilePath = None
+      # 既に存在する場合は他者が用意した可能性があるため，使わずに失敗させる．
+      os.mkdir(policy.sessionDir, PRIVATE_DIR_MODE)
+      try:
+        descriptor, profilePath = tempfile.mkstemp(prefix=PROFILE_TEMP_PREFIX, suffix=PROFILE_TEMP_SUFFIX)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as profileFile:
+          os.fchmod(profileFile.fileno(), PRIVATE_FILE_MODE)
+          profileFile.write(profile)
+        return forwarder.runChild([SANDBOX_EXEC_PATH, "-f", profilePath, *cmdArgs], environment)
+      finally:
+        if profilePath is not None:
+          removeFile(profilePath)
+        removeTree(policy.sessionDir)
+
+  def collectDenials(self, policy: SandboxPolicy, startedAt: float) -> List[str]:
+    """システムログから，この起動で拒否された操作を多い順に集める．"""
+    time.sleep(DENIAL_LOG_DELAY_SECONDS)
+    start = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(startedAt - DENIAL_LOG_MARGIN_SECONDS))
+    predicate = f'sender == "Sandbox" AND eventMessage CONTAINS "{os.path.basename(policy.sessionDir)}"'
+    command = [LOG_COMMAND_PATH, "show", "--start", start, "--style", "ndjson", "--predicate", predicate]
+    try:
+      result = subprocess.run(command, capture_output=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+      raise ConfigError(f"拒否ログを取得できません: {error}") from error
+    messages = [json.loads(line).get("eventMessage", "") for line in result.stdout.splitlines() if line.startswith(b"{")]
+    matches = [self.DENIAL_PATTERN.search(message) for message in messages]
+    counts = Counter(f"{match['operation']}  [{match['process']}]" for match in matches if match)
+    return [operation for operation, _ in counts.most_common()]
+
+
+class SignalForwarder:
+  """終了シグナルを子プロセスへ中継し，自身は後始末まで生き残る．"""
+
+  FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+  # 端末の Ctrl-C は子にも直接届くため中継しない．SIG_IGN は子へ継承されるので使わない．
+  ABSORBED_SIGNALS = (signal.SIGINT, signal.SIGQUIT)
+
+  def __init__(self):
+    self.child: Optional[subprocess.Popen] = None
+    self.pendingSignal: Optional[int] = None
+    self.resumedAt: Optional[float] = None
+    self.previousHandlers = {}
+
+  def __enter__(self) -> "SignalForwarder":
+    for signalNumber in (*self.FORWARDED_SIGNALS, *self.ABSORBED_SIGNALS, signal.SIGCONT):
+      self.previousHandlers[signalNumber] = signal.signal(signalNumber, self.handleSignal)
+    return self
+
+  def __exit__(self, *_) -> None:
+    for signalNumber, handler in self.previousHandlers.items():
+      signal.signal(signalNumber, handler)
+
+  def handleSignal(self, signalNumber: int, _frame) -> None:
+    """子の起動前なら保留し，起動後なら中継する．"""
+    if signalNumber == signal.SIGCONT:
+      self.resumedAt = time.monotonic()
+    elif self.child is None:
+      self.pendingSignal = signalNumber
+    elif signalNumber in self.FORWARDED_SIGNALS:
+      self.sendToChild(signalNumber)
+
+  def sendToChild(self, signalNumber: int) -> None:
+    """終了を回収する前の子へシグナルを送る．
+
+    Popen.send_signal は内部で終了状態を回収し，waitChild と競合するため使わない．
+    """
+    if self.child is not None and self.child.returncode is None:
+      try:
+        os.kill(self.child.pid, signalNumber)
+      except ProcessLookupError:
+        pass
+
+  def runChild(self, command: List[str], environment: Dict[str, str]) -> int:
+    """子プロセスを実行し，シェルと同じ規則の終了コードを返す．"""
+    if self.pendingSignal is not None:
+      return SIGNAL_EXIT_BASE + self.pendingSignal
+    self.child = subprocess.Popen(command, env=environment)
+    if self.pendingSignal is not None:
+      self.sendToChild(self.pendingSignal)
+    returnCode = self.waitChild()
+    return returnCode if returnCode >= 0 else SIGNAL_EXIT_BASE - returnCode
+
+  def waitChild(self) -> int:
+    """子の終了を待つ．子だけが停止した場合は，シェルへ制御が戻るように自身も停止する．
+
+    全画面の CLI は Ctrl-Z を受けると自分で停止シグナルを送るが，隔離内からは ai-jail に届かない．
+    """
+    while True:
+      _, status = os.waitpid(self.child.pid, os.WUNTRACED)
+      if not os.WIFSTOPPED(status):
+        self.child.returncode = os.waitstatus_to_exitcode(status)
+        return self.child.returncode
+      time.sleep(STOP_SETTLE_SECONDS)
+      # 端末からの停止で自身も止まり，既に再開された後なら，もう一度止まらない．
+      if self.resumedAt is None or time.monotonic() - self.resumedAt > RESUME_GRACE_SECONDS:
+        os.kill(os.getpid(), signal.SIGSTOP)
+      self.sendToChild(signal.SIGCONT)
+
+
+def removeFile(path: str) -> None:
+  """ファイルを削除する．失敗は握りつぶさず警告する．"""
+  try:
+    os.unlink(path)
+  except FileNotFoundError:
+    pass
+  except OSError as error:
+    printMessage(f"一時ファイルを削除できません: {path}: {error}")
+
+
+def removeTree(path: str) -> None:
+  """ディレクトリを削除する．終了後も残った子が使用中の場合は警告に留める．"""
+  try:
+    shutil.rmtree(path)
+  except OSError as error:
+    printMessage(f"一時領域を削除できません: {path}: {error}")
+
+
+def runBackend(policy: SandboxPolicy, cmdArgs: List[str]) -> int:
+  """隔離機構の差し替え境界．別機構へ移行するときはここだけを変更する．"""
+  return SandboxExecBackend().run(policy, cmdArgs)
+
+
+def collectBackendDenials(policy: SandboxPolicy, startedAt: float) -> List[str]:
+  """拒否された操作の取得も，隔離機構の差し替え境界に含める．"""
+  return SandboxExecBackend().collectDenials(policy, startedAt)
+
+
+# ---------------------------------------------------------------------------
+# 監査ログと画面出力
+# ---------------------------------------------------------------------------
+
+def printMessage(message: str) -> None:
+  """利用者向けの通知を標準エラー出力へ書く．"""
+  print(f"ai-jail: {message}", file=sys.stderr)
+
+
+def writeAuditLog(event: str, cwd: str, options: CliOptions, exitCode: Optional[int]) -> None:
+  """監査イベントを1行の JSON として追記する．
+
+  引数には秘密情報が含まれうるため，記録するのはコマンド名だけにする．
+  """
+  record = {
+    "schemaVersion": AUDIT_SCHEMA_VERSION,
+    "ts": int(time.time()),
+    "event": event,
+    "cwd": cwd,
+    "cmd": os.path.basename(options.cmdArgs[0]),
+    "allowEnv": options.allowEnv,
+    "exitCode": exitCode,
+  }
+  line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+  logPath = getAuditLogPath()
+  try:
+    os.makedirs(os.path.dirname(os.path.abspath(logPath)), mode=PRIVATE_DIR_MODE, exist_ok=True)
+    descriptor = os.open(logPath, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, PRIVATE_FILE_MODE)
+    try:
+      os.fchmod(descriptor, PRIVATE_FILE_MODE)
+      os.write(descriptor, line.encode("utf-8", "surrogateescape"))
+    finally:
+      os.close(descriptor)
+  except OSError as error:
+    # 記録に失敗しても隔離自体は有効なので，警告に留める．
+    printMessage(f"監査ログへ記録できません: {logPath}: {error}")
+
+
+def printDenials(policy: SandboxPolicy, startedAt: float) -> None:
+  """拒否された操作を表示する．取得に失敗しても，子の終了コードは変えない．"""
+  try:
+    denials = collectBackendDenials(policy, startedAt)
+  except ConfigError as error:
+    printMessage(str(error))
+    return
+  printMessage(f"拒否された操作: {len(denials)}種類")
+  for denial in denials[:MAX_REPORTED_DENIALS]:
+    print(f"  {denial}", file=sys.stderr)
+  if len(denials) > MAX_REPORTED_DENIALS:
+    print(f"  ほか{len(denials) - MAX_REPORTED_DENIALS}種類", file=sys.stderr)
+
+
+def printDryRun(policy: SandboxPolicy, cmdArgs: List[str]) -> None:
+  """プロファイルと起動予定コマンドを，全体が有効な SBPL になる形で表示する．"""
+  command = shlex.join([SANDBOX_EXEC_PATH, "-f", f"$TMPDIR/{PROFILE_TEMP_PREFIX}*{PROFILE_TEMP_SUFFIX}", *cmdArgs])
+  print(";; 起動予定コマンド")
+  for line in command.splitlines():
+    print(f";;   {line}")
+  print(SandboxExecBackend().renderProfile(policy), end="")
+
+
+# ---------------------------------------------------------------------------
+# 全体の流れ
+# ---------------------------------------------------------------------------
+
+def launch(cwd: str, options: CliOptions) -> int:
+  """ガードを通過した場合だけ，隔離環境でコマンドを実行する．"""
+  context = resolveGitContext(cwd)
+  ensureLaunchable(cwd, context)
+  policy = buildPolicy(cwd, context, options)
+  cmdArgs = list(options.cmdArgs)
+  if options.dryRun:
+    printDryRun(policy, cmdArgs)
+    return EXIT_OK
+  if shutil.which(cmdArgs[0]) is None:
+    printMessage(f"コマンドが見つかりません: {cmdArgs[0]}")
+    writeAuditLog(EVENT_LAUNCH_FAILED, cwd, options, EXIT_COMMAND_NOT_FOUND)
+    return EXIT_COMMAND_NOT_FOUND
+  writeAuditLog(EVENT_STARTED, cwd, options, None)
+  startedAt = time.time()
+  exitCode = runBackend(policy, cmdArgs)
+  if exitCode != EXIT_OK:
+    writeAuditLog(EVENT_ABNORMAL_EXIT, cwd, options, exitCode)
+  if options.reportDenials:
+    printDenials(policy, startedAt)
+  return exitCode
+
+
+def main(arguments: List[str]) -> int:
+  """例外を終了コードと監査ログへ変換する．"""
+  try:
+    options = parseArguments(arguments)
+  except UsageError as error:
+    printMessage(str(error))
+    print(USAGE, end="", file=sys.stderr)
+    return EXIT_BLOCKED
+  if options.showHelp:
+    print(USAGE, end="")
+    return EXIT_OK
+  cwd = ""
+  try:
+    cwd = canonicalizePath(os.getcwd())
+    return launch(cwd, options)
+  except BlockedError as error:
+    printMessage(str(error))
+    writeAuditLog(error.event, cwd, options, EXIT_BLOCKED)
+    return EXIT_BLOCKED
+  except (ConfigError, OSError) as error:
+    printMessage(str(error))
+    writeAuditLog(EVENT_LAUNCH_FAILED, cwd, options, EXIT_CONFIG_ERROR)
+    return EXIT_CONFIG_ERROR
+
+
+if __name__ == "__main__":
+  sys.exit(main(sys.argv[1:]))

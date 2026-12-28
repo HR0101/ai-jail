@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "clis": {
+    "agy": {
+      "subpaths": [
+        "~/.gemini/antigravity-cli/annotations",
+        "~/.gemini/antigravity-cli/brain",
+        "~/.gemini/antigravity-cli/cache",
+        "~/.gemini/antigravity-cli/conversations",
+        "~/.gemini/antigravity-cli/crashes",
+        "~/.gemini/antigravity-cli/implicit",
+        "~/.gemini/antigravity-cli/log",
+        "~/.gemini/antigravity-cli/media_cas",
+        "~/.gemini/antigravity-cli/persistent_terminals",
+        "~/.gemini/antigravity-cli/presence",
+        "~/.gemini/antigravity-cli/scratch"
+      ],
+      "literals": [
+        "~/.gemini/antigravity-cli/history.jsonl",
+        "~/.gemini/antigravity-cli/jetski_state.pbtxt",
+        "~/.gemini/antigravity-cli/last_check.timestamp"
+      ],
+      "prefixes": [
+        "~/.gemini/antigravity-cli/antigravity-oauth-token",
+        "~/.gemini/antigravity-cli/cli.log",
+        "~/.gemini/antigravity-cli/conversation_summaries.db",
+        "~/.gemini/antigravity-cli/jetbox_summaries_proto.pb"
+      ],
+      "privatePrefixes": [
+        "~/.gemini/antigravity-cli/antigravity-oauth-token",
+        "~/.gemini/antigravity-cli/brain",
+        "~/.gemini/antigravity-cli/conversation",
+        "~/.gemini/antigravity-cli/history.jsonl",
+        "~/.gemini/oauth_creds.json",
+        "~/.gemini/antigravity-unified-session",
+        "~/.gemini/google_accounts.json"
+      ]
+    },
+    "claude": {
+      "subpaths": [
+        "~/.claude/file-history",
+        "~/.claude/projects",
+        "~/.claude/sessions",
+        "~/.local/state/claude/locks",
+        "~/Library/Caches/claude-cli-nodejs"
+      ],
+      "literals": [],
+      "prefixes": [
+        "~/.claude/history.jsonl"
+      ],
+      "privatePrefixes": [
+        "~/.claude.json",
+        "~/.claude/.credentials.json",
+        "~/.claude/file-history",
+        "~/.claude/history.jsonl",
+        "~/.claude/projects"
+      ]
+    },
+    "codex": {
+      "subpaths": [
+        "~/.codex/cache",
+        "~/.codex/log",
+        "~/.codex/sessions",
+        "~/.codex/thread-writer-locks",
+        "~/.codex/tmp"
+      ],
+      "literals": [
+        "~/.codex/history.jsonl",
+        "~/.codex/installation_id",
+        "~/.codex/session_index.jsonl",
+        "~/.codex/session_index.jsonl.lock"
+      ],
+      "prefixes": [
+        "~/.codex/goals_1.sqlite",
+        "~/.codex/logs_2.sqlite",
+        "~/.codex/memories_1.sqlite",
+        "~/.codex/models_cache.json",
+        "~/.codex/queue_1.sqlite",
+        "~/.codex/state_5.sqlite",
+        "~/.codex/thread_history_1.sqlite",
+        "~/.codex/turn_metadata_1.sqlite"
+      ],
+      "privatePrefixes": [
+        "~/.codex/auth.json",
+        "~/.codex/history.jsonl",
+        "~/.codex/logs_",
+        "~/.codex/memories",
+        "~/.codex/sessions",
+        "~/.codex/state_",
+        "~/.codex/thread_history_"
+      ]
+    }
+  }
+}

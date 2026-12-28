@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  common:
+    uses: HR0101/gh-ci-bootstrap/.github/workflows/common-ci.yml@v1
+    with:
+      # 自動テストは実機の sandbox-exec を使うため，Linux のランナーでは動かない．
+      # push の前に手元で python3 -m unittest discover -s tests -v を実行する．
+      enable-python: false
