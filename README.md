@@ -95,3 +95,7 @@ python3 -m unittest discover -s tests -v
 ```
 
 偽のホームを一時ディレクトリに作り，実機の `sandbox-exec` で検証します．隔離は入れ子にできないため，ai-jail の中では実行できません．
+
+## ライセンス
+
+[MIT License](LICENSE)
